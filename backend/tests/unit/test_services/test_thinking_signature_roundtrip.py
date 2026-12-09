@@ -132,6 +132,8 @@ async def test_stream_thinking_signature_round_trip_through_openai_client(suppli
     assert tool_deltas[0]["extra_content"] == {
         "anthropic": {"thinking_blocks": expected_blocks}
     }
+    arguments = "".join(delta["function"]["arguments"] for delta in tool_deltas)
+    assert json.loads(arguments) == {"url": "https://a.b"}
     # Signed blocks are cached by tool_call_id; converted reasoning is not
     # cached per delta (it is never replayed to Anthropic upstreams).
     assert json.loads(kv.data["tool_call_extra:toolu_1"]) == {
@@ -154,7 +156,7 @@ async def test_stream_thinking_signature_round_trip_through_openai_client(suppli
                     {
                         "id": "toolu_1",
                         "type": "function",
-                        "function": {"name": "web_fetch", "arguments": '{"url":"https://a.b"}'},
+                        "function": {"name": "web_fetch", "arguments": arguments},
                     }
                 ],
             },
@@ -177,6 +179,7 @@ async def test_stream_thinking_signature_round_trip_through_openai_client(suppli
     assert assistant["role"] == "assistant"
     assert [b["type"] for b in assistant["content"]] == ["thinking", "text", "tool_use"]
     assert assistant["content"][0] == expected_blocks[0]
+    assert assistant["content"][2]["input"] == {"url": "https://a.b"}
 
 
 def test_non_stream_interleaved_thinking_rides_on_each_tool_call():
