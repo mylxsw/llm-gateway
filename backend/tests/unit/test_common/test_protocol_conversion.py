@@ -979,6 +979,20 @@ async def _agen(chunks):
         yield c
 
 
+async def _converted_stream_events(events, *, source, target):
+    upstream = _agen([f"data: {json.dumps(event)}\n\n".encode() for event in events])
+    decoder = SSEDecoder()
+    payloads = []
+    async for chunk in convert_stream_for_user(
+        request_protocol=target,
+        supplier_protocol=source,
+        upstream=upstream,
+        model="test",
+    ):
+        payloads.extend(decoder.feed(chunk))
+    return [p if p == "[DONE]" else json.loads(p) for p in payloads]
+
+
 @pytest.mark.asyncio
 async def test_convert_stream_openai_to_anthropic():
     chunk_1 = {
@@ -1072,6 +1086,183 @@ async def test_convert_stream_anthropic_to_openai():
         next(p for p in content_payloads if '"chat.completion.chunk"' in p)
     )
     assert chunk_obj["choices"][0]["delta"]["content"] == "Hi"
+
+
+@pytest.mark.parametrize(
+    ("initial_input", "fragments", "expected_chunks"),
+    [
+        ({}, ['{"command": "pwd"}'], ["", '{"command": "pwd"}']),
+        ({}, ['{"a":', " 1}"], ["", '{"a":', " 1}"]),
+        ({}, ["{}"], ["", "{}"]),
+        ({}, [], ["", "{}"]),
+        ({}, [""], ["", "{}"]),
+        ("", [], ["", "{}"]),
+        ("{}", ['{"a": 1}'], ["", '{"a": 1}']),
+        ("{}", [], ["", "{}"]),
+        ("  ", [], ["", "{}"]),
+        (None, [], ["", "{}"]),
+        ({"x": 1}, [], ['{"x": 1}']),
+        ('{"x": 1}', [], ['{"x": 1}']),
+    ],
+    ids=[
+        "single-delta",
+        "split-deltas",
+        "empty-object-delta",
+        "no-deltas",
+        "empty-delta",
+        "empty-string-input",
+        "string-object-placeholder-with-delta",
+        "string-object-placeholder-without-delta",
+        "whitespace-input",
+        "null-input",
+        "initial-object",
+        "initial-string",
+    ],
+)
+async def test_anthropic_stream_tool_arguments(initial_input, fragments, expected_chunks):
+    events = [
+        {"type": "message_start", "message": {"id": "msg_1"}},
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "text", "text": "Checking."},
+        },
+        {"type": "content_block_stop", "index": 0},
+    ]
+    for index, tool_input, deltas in [(1, initial_input, fragments), (2, {}, [])]:
+        events.append(
+            {
+                "type": "content_block_start",
+                "index": index,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": f"toolu_{index}",
+                    "name": f"tool_{index}",
+                    "input": tool_input,
+                },
+            }
+        )
+        for fragment in deltas:
+            events.append(
+                {
+                    "type": "content_block_delta",
+                    "index": index,
+                    "delta": {"type": "input_json_delta", "partial_json": fragment},
+                }
+            )
+        events.append({"type": "content_block_stop", "index": index})
+    events.extend(
+        [
+            {"type": "message_delta", "delta": {"stop_reason": "tool_use"}},
+            {"type": "message_stop"},
+        ]
+    )
+
+    chunks = await _converted_stream_events(events, source="anthropic", target="openai")
+    choices = [chunk["choices"][0] for chunk in chunks if chunk != "[DONE]"]
+    assert choices[0]["delta"] == {"role": "assistant", "content": "Checking."}
+    assert choices[-1]["finish_reason"] == "tool_calls"
+    tool_deltas = [
+        call for choice in choices for call in choice["delta"].get("tool_calls", [])
+    ]
+    assert [call["index"] for call in tool_deltas] == [0] * len(expected_chunks) + [1, 1]
+    for index, expected in enumerate([expected_chunks, ["", "{}"]]):
+        start, *argument_deltas = [call for call in tool_deltas if call["index"] == index]
+        assert start == {
+            "index": index,
+            "id": f"toolu_{index + 1}",
+            "type": "function",
+            "function": {"name": f"tool_{index + 1}", "arguments": expected[0]},
+        }
+        assert argument_deltas == [
+            {"index": index, "function": {"arguments": fragment}}
+            for fragment in expected[1:]
+        ]
+        arguments = "".join(
+            call["function"]["arguments"] for call in [start, *argument_deltas]
+        )
+        assert arguments == "".join(expected)
+        assert isinstance(json.loads(arguments), dict)
+
+
+@pytest.mark.parametrize("ending", ["message_delta", "message_stop", "eof"])
+async def test_anthropic_stream_flushes_unclosed_tools(ending):
+    events = [
+        {
+            "type": "content_block_start",
+            "index": index,
+            "content_block": {
+                "type": "tool_use",
+                "id": f"toolu_{index}",
+                "name": f"tool_{index}",
+                "input": tool_input,
+            },
+        }
+        for index, tool_input in [(3, {}), (2, {"x": 1}), (1, {})]
+    ]
+    if ending == "message_delta":
+        events.append({"type": ending, "delta": {"stop_reason": "tool_use"}})
+    if ending != "eof":
+        events.append({"type": "message_stop"})
+
+    chunks = await _converted_stream_events(events, source="anthropic", target="openai")
+    assert chunks[-1] == "[DONE]"
+    choices = [chunk["choices"][0] for chunk in chunks[:-1]]
+    assert [
+        (call["index"], call["function"]["arguments"])
+        for choice in choices
+        for call in choice["delta"].get("tool_calls", [])
+    ] == [(0, ""), (1, '{"x": 1}'), (2, ""), (0, "{}"), (2, "{}")]
+    assert [choice["finish_reason"] for choice in choices] == (
+        [None] * 5 + (["tool_calls"] if ending == "message_delta" else [])
+    )
+
+
+@pytest.mark.parametrize("index_fields", [{}, {"index": False}], ids=["missing", "bool"])
+@pytest.mark.parametrize("fragment", ['{"a": 1}', None], ids=["with-delta", "no-delta"])
+async def test_anthropic_stream_routes_unindexed_events_to_the_only_tool(
+    index_fields, fragment
+):
+    events = [
+        {
+            "type": "content_block_start",
+            "index": 1,
+            "content_block": {
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": "lookup",
+                "input": {},
+            },
+        },
+    ]
+    if fragment is not None:
+        events.append(
+            {
+                "type": "content_block_delta",
+                "delta": {"type": "input_json_delta", "partial_json": fragment},
+                **index_fields,
+            }
+        )
+    events.extend(
+        [
+            {"type": "content_block_stop", **index_fields},
+            {
+                "type": "content_block_delta",
+                "index": 2,
+                "delta": {"type": "text_delta", "text": "Checking."},
+            },
+            {"type": "message_stop"},
+        ]
+    )
+
+    chunks = await _converted_stream_events(events, source="anthropic", target="openai")
+    start, arguments, text, done = chunks
+    assert start["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"] == ""
+    assert arguments["choices"][0]["delta"]["tool_calls"] == [
+        {"index": 0, "function": {"arguments": fragment or "{}"}}
+    ]
+    assert text["choices"][0]["delta"] == {"content": "Checking."}
+    assert done == "[DONE]"
 
 
 @pytest.mark.asyncio
@@ -1966,7 +2157,106 @@ async def test_convert_stream_gemini_to_anthropic():
 
 
 @pytest.mark.asyncio
-async def test_convert_stream_anthropic_to_gemini():
+async def test_openai_to_gemini_suppresses_empty_tool_buffering_chunks():
+    tool = {"function": {"name": "lookup", "arguments": '{"a": 1}'}}
+    events = [
+        _openai_stream_chunk({"content": "", "tool_calls": [tool]}),
+        _openai_stream_chunk({"content": "Checking."}),
+        _openai_stream_chunk({}, finish_reason="tool_calls"),
+        {
+            "choices": [],
+            "usage": {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5},
+        },
+    ]
+
+    chunks = await _converted_stream_events(events, source="openai", target="gemini")
+    text_chunk, finish_chunk, usage_chunk = chunks
+    assert text_chunk["candidates"][0]["content"]["parts"] == [{"text": "Checking."}]
+    finish = finish_chunk["candidates"][0]
+    assert finish["finishReason"] == "STOP"
+    assert finish["content"]["parts"] == [
+        {"functionCall": {"name": "lookup", "args": {"a": 1}}}
+    ]
+    assert usage_chunk["usageMetadata"] == {
+        "promptTokenCount": 2,
+        "candidatesTokenCount": 3,
+        "totalTokenCount": 5,
+    }
+
+
+def _openai_stream_chunk(delta, finish_reason=None):
+    return {"choices": [{"delta": delta, "finish_reason": finish_reason}]}
+
+
+async def _gemini_function_parts(*calls):
+    events = [_openai_stream_chunk({"tool_calls": [call]}) for call in calls]
+    events.append(_openai_stream_chunk({}, finish_reason="tool_calls"))
+    chunks = await _converted_stream_events(events, source="openai", target="gemini")
+    return [
+        part["functionCall"]
+        for chunk in chunks
+        for part in chunk["candidates"][0]["content"]["parts"]
+        if "functionCall" in part
+    ]
+
+
+@pytest.mark.parametrize(
+    "index_fields", [{}, {"index": False}], ids=["missing", "bool"]
+)
+@pytest.mark.parametrize("include_ids", [True, False], ids=["with-ids", "no-ids"])
+async def test_openai_to_gemini_keeps_unindexed_tool_calls_separate(
+    index_fields, include_ids
+):
+    calls = []
+    for value in [1, 2]:
+        call = {
+            **index_fields,
+            "function": {"name": "lookup", "arguments": json.dumps({"a": value})},
+        }
+        if include_ids:
+            call["id"] = f"call_{value}"
+        calls.append(call)
+
+    assert await _gemini_function_parts(*calls) == [
+        {"name": "lookup", "args": {"a": 1}},
+        {"name": "lookup", "args": {"a": 2}},
+    ]
+
+
+async def test_openai_to_gemini_joins_unindexed_argument_fragments():
+    assert await _gemini_function_parts(
+        {"function": {"name": "lookup", "arguments": '{"a":'}},
+        {"function": {"arguments": " 1}"}},
+    ) == [{"name": "lookup", "args": {"a": 1}}]
+
+
+async def test_openai_to_gemini_routes_unindexed_fragments_by_id_and_recency():
+    assert await _gemini_function_parts(
+        {"id": "call_1", "function": {"name": "lookup", "arguments": '{"a":'}},
+        {"id": "call_2", "function": {"arguments": '{"b":'}},
+        {"id": "call_1", "function": {"name": "lookup", "arguments": "1"}},
+        {"function": {"arguments": "}"}},
+        {"id": "call_2", "function": {"name": "other", "arguments": "2"}},
+        {"function": {"arguments": "}"}},
+    ) == [
+        {"name": "lookup", "args": {"a": 1}},
+        {"name": "other", "args": {"b": 2}},
+    ]
+
+
+async def test_openai_to_gemini_flushes_tool_calls_in_index_order():
+    assert await _gemini_function_parts(
+        {"index": 1, "function": {"name": "second", "arguments": '{"a": 2}'}},
+        {"index": 0, "function": {"name": "first", "arguments": '{"a": 1}'}},
+    ) == [
+        {"name": "first", "args": {"a": 1}},
+        {"name": "second", "args": {"a": 2}},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("include_finish", [True, False], ids=["finish", "message-stop"])
+async def test_convert_stream_anthropic_to_gemini(include_finish):
     """Test chain conversion: Anthropic -> OpenAI -> Gemini stream."""
     upstream_events = [
         {
@@ -1994,12 +2284,36 @@ async def test_convert_stream_anthropic_to_gemini():
         },
         {"type": "content_block_stop", "index": 0},
         {
-            "type": "message_delta",
-            "delta": {"stop_reason": "end_turn"},
-            "usage": {"output_tokens": 2},
+            "type": "content_block_start",
+            "index": 1,
+            "content_block": {
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": "run",
+                "input": {},
+            },
         },
-        {"type": "message_stop"},
+        {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {"type": "input_json_delta", "partial_json": '{"command":'},
+        },
+        {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {"type": "input_json_delta", "partial_json": ' "pwd"}'},
+        },
+        {"type": "content_block_stop", "index": 1},
     ]
+    if include_finish:
+        upstream_events.append(
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "tool_use"},
+                "usage": {"output_tokens": 2},
+            }
+        )
+    upstream_events.append({"type": "message_stop"})
     upstream = _agen([f"data: {json.dumps(e)}\n\n".encode() for e in upstream_events])
 
     out = b""
@@ -2015,17 +2329,16 @@ async def test_convert_stream_anthropic_to_gemini():
     payloads = decoder.feed(out)
     # Gemini stream format uses candidates[].content.parts[]
     gemini_chunks = [json.loads(p) for p in payloads if p.strip() != "[DONE]"]
-    assert len(gemini_chunks) > 0
-    # Find chunk with text content
-    text_found = False
-    for chunk in gemini_chunks:
-        candidates = chunk.get("candidates", [])
-        for cand in candidates:
-            parts = cand.get("content", {}).get("parts", [])
-            for part in parts:
-                if isinstance(part.get("text"), str) and part["text"]:
-                    text_found = True
-    assert text_found, "Expected Gemini stream to contain text parts"
+    parts = [
+        part
+        for chunk in gemini_chunks
+        for candidate in chunk["candidates"]
+        for part in candidate["content"]["parts"]
+    ]
+    assert {"text": "Hola"} in parts
+    assert [part["functionCall"] for part in parts if "functionCall" in part] == [
+        {"name": "run", "args": {"command": "pwd"}}
+    ]
 
 
 def test_convert_request_openai_responses_to_gemini():

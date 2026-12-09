@@ -1903,15 +1903,31 @@ class SDKStreamConverter(IStreamConverter):
         decoder = _SSEDecoder()
         response_id: Optional[str] = None
         sent_role = False
-        current_tool_id: Optional[str] = None
-        current_tool_name: Optional[str] = None
-        current_tool_index = 0
+        # Anthropic block index -> (OpenAI tool index, arguments emitted).
+        active_tools: dict[int, tuple[int, bool]] = {}
+        next_tool_index = 0
         done = False
         final_usage: Optional[Dict[str, Any]] = None
         # Signed thinking blocks waiting to ride on the next tool call, so the
         # client can replay them (see thinking_extra).
         pending_thinking: List[Dict[str, Any]] = []
         current_thinking: Optional[Dict[str, Any]] = None
+
+        def argument_chunk(tool_index: int, arguments: str) -> bytes:
+            delta = {
+                "tool_calls": [
+                    {"index": tool_index, "function": {"arguments": arguments}}
+                ]
+            }
+            return _encode_sse_json(
+                self._create_openai_chunk(response_id, model, delta, None)
+            )
+
+        def flush_open_tools() -> Iterator[bytes]:
+            for tool_index, arguments_emitted in sorted(active_tools.values()):
+                if not arguments_emitted:
+                    yield argument_chunk(tool_index, "{}")
+            active_tools.clear()
 
         async for chunk in upstream:
             for payload in decoder.feed(chunk):
@@ -1926,11 +1942,25 @@ class SDKStreamConverter(IStreamConverter):
                     continue
 
                 event_type = data.get("type")
+                raw_index = data.get("index")
+                has_index = type(raw_index) is int
+                block_index = raw_index if has_index else 0
+                if (
+                    not has_index
+                    and event_type in ("content_block_delta", "content_block_stop")
+                    and len(active_tools) == 1
+                ):
+                    block_index = next(iter(active_tools))
 
                 if event_type == "content_block_stop":
                     if current_thinking is not None and current_thinking["signature"]:
                         pending_thinking.append(current_thinking)
                     current_thinking = None
+                    tool_state = active_tools.pop(block_index, None)
+                    if tool_state is not None:
+                        tool_index, arguments_emitted = tool_state
+                        if not arguments_emitted:
+                            yield argument_chunk(tool_index, "{}")
                     continue
 
                 if event_type == "message_start":
@@ -1992,23 +2022,26 @@ class SDKStreamConverter(IStreamConverter):
                                     )
                                 )
                         elif block_type == "tool_use":
-                            current_tool_id = content_block.get("id")
-                            current_tool_name = content_block.get("name")
-                            if isinstance(data.get("index"), int):
-                                current_tool_index = data["index"]
+                            tool_index = next_tool_index
+                            next_tool_index += 1
                             tool_args = content_block.get("input")
-                            if isinstance(tool_args, dict):
+                            # Anthropic normally starts with an empty input placeholder.
+                            arguments = ""
+                            if isinstance(tool_args, dict) and tool_args:
                                 arguments = json.dumps(tool_args, ensure_ascii=False)
-                            elif isinstance(tool_args, str):
+                            elif (
+                                isinstance(tool_args, str)
+                                and tool_args.strip()
+                                and tool_args.strip() != "{}"
+                            ):
                                 arguments = tool_args
-                            else:
-                                arguments = "{}"
+                            active_tools[block_index] = (tool_index, bool(arguments))
                             tool_call: Dict[str, Any] = {
-                                "index": current_tool_index,
-                                "id": current_tool_id,
+                                "index": tool_index,
+                                "id": content_block.get("id"),
                                 "type": "function",
                                 "function": {
-                                    "name": current_tool_name,
+                                    "name": content_block.get("name"),
                                     "arguments": arguments,
                                 },
                             }
@@ -2067,29 +2100,16 @@ class SDKStreamConverter(IStreamConverter):
                             if current_thinking is not None and isinstance(signature, str):
                                 current_thinking["signature"] += signature
                         elif delta_type == "input_json_delta":
-                            partial_json = delta_obj.get("partial_json") or ""
-                            if partial_json:
-                                delta = {
-                                    "tool_calls": [
-                                        {
-                                            "index": current_tool_index,
-                                            "id": current_tool_id,
-                                            "type": "function",
-                                            "function": {
-                                                "name": current_tool_name,
-                                                "arguments": partial_json,
-                                            },
-                                        }
-                                    ]
-                                }
-                                if not sent_role:
-                                    delta["role"] = "assistant"
-                                    sent_role = True
-                                yield _encode_sse_json(
-                                    self._create_openai_chunk(
-                                        response_id, model, delta, None
-                                    )
-                                )
+                            partial_json = delta_obj.get("partial_json")
+                            tool_state = active_tools.get(block_index)
+                            if (
+                                isinstance(partial_json, str)
+                                and partial_json
+                                and tool_state is not None
+                            ):
+                                tool_index, _ = tool_state
+                                active_tools[block_index] = (tool_index, True)
+                                yield argument_chunk(tool_index, partial_json)
                     continue
 
                 if event_type == "message_delta":
@@ -2117,6 +2137,8 @@ class SDKStreamConverter(IStreamConverter):
                                 "cached_tokens": cache_read,
                             }
 
+                    for open_tool_chunk in flush_open_tools():
+                        yield open_tool_chunk
                     yield _encode_sse_json(
                         self._create_openai_chunk(response_id, model, {}, finish_reason)
                     )
@@ -2139,11 +2161,15 @@ class SDKStreamConverter(IStreamConverter):
 
                 if event_type == "message_stop":
                     if not done:
+                        for open_tool_chunk in flush_open_tools():
+                            yield open_tool_chunk
                         yield _encode_sse_data("[DONE]")
                         done = True
                     continue
 
         if not done:
+            for open_tool_chunk in flush_open_tools():
+                yield open_tool_chunk
             yield _encode_sse_data("[DONE]")
 
     async def _convert_openai_to_anthropic(
@@ -2404,6 +2430,40 @@ class SDKStreamConverter(IStreamConverter):
         model: str,
     ) -> AsyncGenerator[bytes, None]:
         decoder = _SSEDecoder()
+        pending_tools: dict[int, dict[str, str]] = {}
+        last_tool_index: int | None = None
+
+        def resolve_tool_index(
+            raw_index: Any, position: int, tool_id: str, name: str
+        ) -> int:
+            if type(raw_index) is int:
+                return raw_index
+            if tool_id:
+                for index, tool in pending_tools.items():
+                    if tool["id"] == tool_id:
+                        return index
+
+            existing = pending_tools.get(position)
+            if existing is None:
+                return position
+            if (
+                (tool_id and existing["id"] and tool_id != existing["id"])
+                or (existing["name"] and name)
+            ):
+                return max(pending_tools) + 1
+            return last_tool_index if last_tool_index is not None else position
+
+        def flush_tool_parts() -> list[Dict[str, Any]]:
+            parts = []
+            for _, tool in sorted(pending_tools.items()):
+                if not tool["name"]:
+                    continue
+                args = _safe_json_loads(tool["arguments"] or "{}")
+                if not isinstance(args, dict):
+                    args = {"value": args}
+                parts.append({"functionCall": {"name": tool["name"], "args": args}})
+            pending_tools.clear()
+            return parts
 
         async for chunk in upstream:
             for payload in decoder.feed(chunk):
@@ -2417,11 +2477,16 @@ class SDKStreamConverter(IStreamConverter):
                     continue
 
                 choices = data.get("choices")
-                if not isinstance(choices, list) or not choices:
-                    continue
-                choice = choices[0] if isinstance(choices[0], dict) else {}
+                choice = (
+                    choices[0]
+                    if isinstance(choices, list)
+                    and choices
+                    and isinstance(choices[0], dict)
+                    else {}
+                )
                 delta = choice.get("delta", {})
                 finish_reason = choice.get("finish_reason")
+                usage = data.get("usage")
 
                 parts: list[Dict[str, Any]] = []
                 if isinstance(delta, dict):
@@ -2430,25 +2495,42 @@ class SDKStreamConverter(IStreamConverter):
                         parts.append({"text": text})
                     tool_calls = delta.get("tool_calls")
                     if isinstance(tool_calls, list):
-                        for tool_call in tool_calls:
+                        for position, tool_call in enumerate(tool_calls):
                             if not isinstance(tool_call, dict):
                                 continue
                             fn = tool_call.get("function")
-                            if not isinstance(fn, dict) or not isinstance(
-                                fn.get("name"), str
-                            ):
+                            if not isinstance(fn, dict):
                                 continue
-                            args = _safe_json_loads(fn.get("arguments"))
-                            if not isinstance(args, dict):
-                                args = {"value": args}
-                            parts.append(
-                                {
-                                    "functionCall": {
-                                        "name": fn["name"],
-                                        "args": args,
-                                    }
-                                }
+                            raw_index = tool_call.get("index")
+                            tool_id = tool_call.get("id")
+                            if not isinstance(tool_id, str):
+                                tool_id = ""
+                            name = fn.get("name")
+                            if not isinstance(name, str):
+                                name = ""
+
+                            tool_index = resolve_tool_index(
+                                raw_index, position, tool_id, name
                             )
+                            tool = pending_tools.setdefault(
+                                tool_index, {"id": "", "name": "", "arguments": ""}
+                            )
+                            if tool_id:
+                                tool["id"] = tool_id
+                            if name:
+                                tool["name"] = name
+                            arguments = fn.get("arguments")
+                            if isinstance(arguments, str):
+                                tool["arguments"] += arguments
+                            last_tool_index = tool_index
+
+                # Gemini expects a complete argument object on a function call.
+                if finish_reason:
+                    parts.extend(flush_tool_parts())
+                    last_tool_index = None
+
+                if not parts and not finish_reason and not isinstance(usage, dict):
+                    continue
 
                 gemini_chunk: Dict[str, Any] = {
                     "candidates": [
@@ -2465,7 +2547,6 @@ class SDKStreamConverter(IStreamConverter):
                 if mapped_finish_reason:
                     gemini_chunk["candidates"][0]["finishReason"] = mapped_finish_reason
 
-                usage = data.get("usage")
                 if isinstance(usage, dict):
                     gemini_chunk["usageMetadata"] = {
                         "promptTokenCount": usage.get("prompt_tokens", 0),
@@ -2478,6 +2559,15 @@ class SDKStreamConverter(IStreamConverter):
                     }
 
                 yield _encode_sse_json(gemini_chunk)
+
+        if parts := flush_tool_parts():
+            yield _encode_sse_json(
+                {
+                    "candidates": [
+                        {"content": {"role": "model", "parts": parts}, "index": 0}
+                    ]
+                }
+            )
 
     async def _generic_stream_conversion(
         self,
