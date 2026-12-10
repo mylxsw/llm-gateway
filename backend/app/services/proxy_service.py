@@ -47,6 +47,7 @@ from app.repositories.provider_repo import ProviderRepository
 from app.rules import CandidateProvider, RuleContext, RuleEngine, TokenUsage
 from app.services.retry_handler import AttemptRecord, RetryHandler
 from app.services.model_turn_repair import ModelTurnRepair
+from app.services.reasoning_passback_repair import ReasoningPassbackRepair
 from app.services.response_format_recovery import ResponseFormatRecovery
 from app.services.tool_reasoning_recovery import ToolReasoningRecovery
 from app.services.model_alias import resolve_alias_target
@@ -956,10 +957,15 @@ class ProxyService:
         model_turn_repair = ModelTurnRepair()
         tool_reasoning_recovery = ToolReasoningRecovery()
         format_recovery = ResponseFormatRecovery(path, body, request_protocol)
+        passback_repair = ReasoningPassbackRepair()
         repair_reasoning_or_turn = tool_reasoning_recovery.repair(model_turn_repair)
 
         def repair_request(candidate: CandidateProvider, response: ProviderResponse) -> bool:
-            return format_recovery.try_repair(candidate, response) or repair_reasoning_or_turn(candidate, response)
+            return (
+                format_recovery.try_repair(candidate, response)
+                or repair_reasoning_or_turn(candidate, response)
+                or passback_repair.try_repair(candidate, response)
+            )
 
         async def forward_fn(candidate: CandidateProvider) -> ProviderResponse:
             supplier_protocol: Optional[str] = None
@@ -1035,6 +1041,7 @@ class ProxyService:
                     no_suffix=self._use_no_suffix(candidate.provider_options),
                 )
                 supplier_body = format_recovery.prepare(candidate, supplier_protocol, supplier_body)
+                supplier_body = passback_repair.prepare(candidate, supplier_body)
                 if self._use_no_suffix(candidate.provider_options):
                     supplier_path = ""
                 client = get_provider_client(supplier_protocol)
@@ -1093,7 +1100,7 @@ class ProxyService:
             image_count=image_count,
             on_failure_attempt=log_failed_attempt,
             repair_request=repair_request,
-            max_repair_attempts=6,  # Three format stages plus the three existing repairs.
+            max_repair_attempts=7,  # Three format stages plus the four existing repairs.
         )
 
         if result.response.body is not None and result.final_provider is not None:
@@ -1486,10 +1493,15 @@ class ProxyService:
         model_turn_repair = ModelTurnRepair()
         tool_reasoning_recovery = ToolReasoningRecovery()
         format_recovery = ResponseFormatRecovery(path, body, request_protocol)
+        passback_repair = ReasoningPassbackRepair()
         repair_reasoning_or_turn = tool_reasoning_recovery.repair(model_turn_repair)
 
         def repair_request(candidate: CandidateProvider, response: ProviderResponse) -> bool:
-            return format_recovery.try_repair(candidate, response) or repair_reasoning_or_turn(candidate, response)
+            return (
+                format_recovery.try_repair(candidate, response)
+                or repair_reasoning_or_turn(candidate, response)
+                or passback_repair.try_repair(candidate, response)
+            )
 
         async def forward_stream_fn(candidate: CandidateProvider):
             async def error_gen(msg: str):
@@ -1568,6 +1580,7 @@ class ProxyService:
                     no_suffix=self._use_no_suffix(candidate.provider_options),
                 )
                 supplier_body = format_recovery.prepare(candidate, supplier_protocol, supplier_body)
+                supplier_body = passback_repair.prepare(candidate, supplier_body)
                 if self._use_no_suffix(candidate.provider_options):
                     supplier_path = ""
                 client = get_provider_client(supplier_protocol)
@@ -1895,7 +1908,7 @@ class ProxyService:
             on_failure_attempt=log_failed_attempt,
             is_meaningful_chunk=stream_chunk_has_text,
             repair_request=repair_request,
-            max_repair_attempts=6,  # Three format stages plus the three existing repairs.
+            max_repair_attempts=7,  # Three format stages plus the four existing repairs.
         )
 
         # Get first chunk to determine status
