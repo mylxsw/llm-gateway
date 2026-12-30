@@ -365,6 +365,16 @@ cd backend
 pytest
 ```
 
+安装 BuildBerth 后，可在仓库根目录对干净提交运行定向后端测试：
+
+```bash
+./backend/run-tests-with-buildberth.sh tests/test_header_stripping.py
+```
+
+后端槽位跨 Worktree 保留独立虚拟环境，每次按 `backend/uv.lock` 同步。
+uv 继续使用本机共享下载缓存。验证未提交改动或仅使用 uv 时，请运行
+`./backend/run-tests.sh tests/test_header_stripping.py`。
+
 ### 数据库迁移
 
 ```bash
