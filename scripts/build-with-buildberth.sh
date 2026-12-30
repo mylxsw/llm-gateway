@@ -37,13 +37,14 @@ installed_tree() {
 # Reinstall unless node_modules is still what this script installed from the
 # current inputs. Runs in the directory that holds package.json.
 install_dependencies() {
+  # Before the stamp: a link carries a matching one along with it.
+  [ ! -L node_modules ] || fail "node_modules is a link; refusing to use or reinstall through it"
   stamp=node_modules/.buildberth-install
   key=$(install_key)
   if [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$key $(installed_tree)" ]; then
     echo "build-with-buildberth: reusing node_modules"
     return
   fi
-  [ ! -L node_modules ] || fail "node_modules is a link; not reinstalling through it"
   rm -f "$stamp"
   npm ci --include=dev --prefer-offline
   printf '%s %s\n' "$key" "$(installed_tree)" >"$stamp"
