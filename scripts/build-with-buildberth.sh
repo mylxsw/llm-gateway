@@ -30,7 +30,7 @@ if [ "${1-}" = --in-slot ]; then
   if [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$key" ]; then
     echo "build-with-buildberth: reusing node_modules"
   else
-    npm ci --prefer-offline
+    npm ci --include=dev --prefer-offline
     printf '%s\n' "$key" >"$stamp"
   fi
   npm run build
@@ -49,7 +49,7 @@ fi
 native() {
   echo "build-with-buildberth: $1; building natively in this checkout" >&2
   cd "$frontend"
-  [ -d node_modules ] || npm ci
+  [ -d node_modules ] || npm ci --include=dev
   exec npm run build
 }
 
