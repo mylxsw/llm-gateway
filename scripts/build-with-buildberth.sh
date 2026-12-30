@@ -59,14 +59,26 @@ case $(buildberth run --keep probe/path 2>&1 || true) in
   *"supply -- "*) ;;
   *) native "this buildberth cannot retain nested directories" ;;
 esac
-changes=$(git -C "$root" status --porcelain --untracked-files=normal 2>/dev/null) ||
+git -C "$root" rev-parse --is-inside-work-tree >/dev/null 2>&1 ||
   native "this is not a Git checkout"
-[ -z "$changes" ] || native "the checkout has uncommitted changes"
 # Ignored settings never reach the slot.
 settings=$(git -C "$root" ls-files --others -- 'frontend/.env*' frontend/.npmrc)
 [ -z "$settings" ] || native "the slot would not see $(printf '%s' "$settings" | tr '\n' ' ')"
 
+# --worktree builds the files on disk, including uncommitted edits. BuildBerth
+# takes new files only by name, so pass the ones under frontend/.
 cd "$root"
+new_files=$(git ls-files -z --others --exclude-standard -- frontend ':(exclude)frontend/out.*' | tr '\0' '\n')
+set -f
+IFS='
+'
+set --
+for file in $new_files; do
+  set -- "$@" --include "$file"
+done
+set +f
+unset IFS
+
 exec buildberth run --project llm-gateway-frontend --profile next-export \
-  --keep frontend/node_modules --slots 2 --wait 300 -- \
+  --worktree "$@" --keep frontend/node_modules --slots 2 --wait 300 -- \
   sh scripts/build-with-buildberth.sh --in-slot "$frontend/out"
