@@ -381,6 +381,18 @@ cd backend
 pytest
 ```
 
+For a targeted backend test on a clean commit, install BuildBerth and run this
+from the repository root:
+
+```bash
+./backend/run-tests-with-buildberth.sh tests/test_header_stripping.py
+```
+
+The backend slot keeps its own virtual environment across Worktrees and syncs
+against `backend/uv.lock` on every run. uv uses its usual per-user download
+cache. To test uncommitted changes or run with uv alone, use
+`./backend/run-tests.sh tests/test_header_stripping.py`.
+
 ### Database Migrations
 
 ```bash
