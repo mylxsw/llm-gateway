@@ -69,6 +69,10 @@ if [ "${1-}" = --in-slot ]; then
 fi
 [ "$#" -eq 0 ] || fail "this script takes no arguments" 2
 
+[ ! -L "$frontend" ] || fail "$frontend is a link; refusing to publish through it"
+[ ! -L "$output" ] && { [ ! -e "$output" ] || [ -d "$output" ]; } ||
+  fail "$output is a link or not a directory; refusing to replace it"
+
 native() {
   echo "build-with-buildberth: $1; building natively in this checkout" >&2
   cd "$frontend"
@@ -101,10 +105,6 @@ for file in $new_files; do
 done
 set +f
 unset IFS
-
-[ ! -L "$frontend" ] || fail "$frontend is a link; refusing to publish through it"
-[ ! -L "$output" ] && { [ ! -e "$output" ] || [ -d "$output" ]; } ||
-  fail "$output is a link or not a directory; refusing to replace it"
 
 staging=$(mktemp -d "$output.buildberth.XXXXXX")
 trap 'rm -rf "$staging"' EXIT
