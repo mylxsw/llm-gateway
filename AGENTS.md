@@ -29,6 +29,16 @@ npm run lint
 - `npm run build`: production build.
 - `npm run lint`: ESLint checks.
 
+### Frontend export from a fresh worktree or clone
+
+```bash
+./scripts/build-with-buildberth.sh
+```
+
+This writes `frontend/out`, as `npm run build` does. It builds in a shared [BuildBerth](https://github.com/mylxsw/buildberth) slot, so a new worktree needs no `node_modules` of its own, and `npm ci` runs again only when `package.json`, the lockfile, `.npmrc`, npm settings, `NODE_ENV` or the Node/npm version change.
+
+Uncommitted edits and new files under `frontend/` that Git does not ignore are built too. With an untracked `frontend/.env*` or `frontend/.npmrc`, or no BuildBerth that supports nested `--keep` paths, the script says why and builds natively in your checkout instead. That native build runs `npm ci` unless `frontend/node_modules` is still what this script installed from the same inputs, so switching the lockfile reinstalls and a hand-installed `node_modules` is replaced; a linked one is refused. The script takes no arguments. After a slot build it replaces only `frontend/out`, and refuses if that is a link. A failed build in the slot leaves the previous output and makes the next build reinstall. To force a reinstall, run `buildberth prune --project llm-gateway-frontend --days 0 --apply`.
+
 ## Local Setup & CI Expectations
 Backend uses `uv` with a Python 3.12 virtualenv; install dependencies from `backend/requirements.txt`. Frontend uses npm (or pnpm/yarn if you prefer) with `frontend/package.json`.
 
